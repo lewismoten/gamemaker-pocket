@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Publishes the firmware images as GitHub Release assets, for Game-Maker: Sandbox Edition's site build to fetch.
+"""Stage firmware release assets and optionally publish them with the GitHub CLI.
 
-Collects bootloader, partitions, firmware and littlefs (the full-library image) for each board from docs/fw/<env>/
-(run scripts/build-pages.sh first, or pass --build), writes pocket-firmware.json (board, file, asset name, sha256, size,
-version) and uploads everything with the GitHub CLI. Nothing is uploaded without --publish; the default is a dry run that
-prints what it would do and the pin to copy into GameMaker's web/scripts/pocketFirmware.json.
-
-  scripts/release_fw.py                 dry run: list assets, sizes and hashes
-  scripts/release_fw.py --build         run scripts/build-pages.sh first (needs PlatformIO), then dry run
-  scripts/release_fw.py --publish       gh release create <tag> with the assets (needs gh logged in)
-Options: --tag fw-YYYY-MM-DD-<git>  --out DIR (where the manifest is written; default .pio/release-fw)
+Run scripts/build-pages.sh first (or pass --build). The default is a dry run.
+--out selects the persistent snapshot (default .pio/release-fw); --tag sets its version.
 """
-import argparse, datetime, hashlib, json, pathlib, subprocess, sys
+import argparse
+import datetime
+import fcntl
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 BOARDS = ["cyd-2432s028", "esp32-3248s035"]
@@ -20,6 +23,59 @@ FILES = ["bootloader.bin", "partitions.bin", "firmware.bin", "littlefs.bin"]
 
 def sh(*a):
     return subprocess.check_output(a, cwd=ROOT, text=True).strip()
+
+
+def save_snapshot(stage, out):
+    """Publish a complete snapshot via a symlink, serialized with other writers.
+
+    Readers needing multiple files from the same snapshot must hold a shared lock on
+    the sibling .<out-name>.lock for their entire read.
+    """
+    out = pathlib.Path(os.path.abspath(out))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    prefix = f".{out.name}.snapshot-"
+    lock = out.parent / f".{out.name}.lock"
+    with lock.open("a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        snapshot = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=out.parent))
+        link = None
+        legacy = None
+        old_snapshot = None
+        try:
+            shutil.copytree(stage, snapshot, dirs_exist_ok=True)
+            if out.is_symlink():
+                target = os.readlink(out)
+                candidate = out.parent / target
+                if (not os.path.isabs(target) and candidate.parent == out.parent
+                        and candidate.name.startswith(prefix)):
+                    old_snapshot = candidate
+            elif out.exists():
+                if not out.is_dir():
+                    raise ValueError(f"output path is not a directory: {out}")
+                legacy = pathlib.Path(tempfile.mkdtemp(prefix=prefix, dir=out.parent))
+                legacy.rmdir()
+                os.rename(out, legacy)
+            # Create a unique sibling link, then atomically replace the visible name.
+            link_dir = pathlib.Path(tempfile.mkdtemp(prefix=f".{out.name}.link-", dir=out.parent))
+            link = link_dir / "link"
+            try:
+                link.symlink_to(snapshot.name, target_is_directory=True)
+                os.replace(link, out)
+            finally:
+                link.unlink(missing_ok=True)
+                link_dir.rmdir()
+            snapshot = None
+        except BaseException:
+            if legacy is not None and not os.path.lexists(out):
+                os.rename(legacy, out)
+                legacy = None
+            raise
+        finally:
+            if snapshot is not None:
+                shutil.rmtree(snapshot)
+        for previous in (legacy, old_snapshot):
+            if previous is not None:
+                shutil.rmtree(previous)
 
 
 def main():
@@ -33,35 +89,34 @@ def main():
         subprocess.check_call(["sh", str(ROOT / "scripts" / "build-pages.sh")])
     git = sh("git", "rev-parse", "--short=7", "HEAD")
     tag = a.tag or f"fw-{datetime.date.today().isoformat()}-{git}"
-    files = []
-    for board in BOARDS:
-        for name in FILES:
-            f = ROOT / "docs" / "fw" / board / name
-            if not f.is_file():
-                sys.exit(f"missing {f.relative_to(ROOT)}; run scripts/build-pages.sh (or --build)")
-            data = f.read_bytes()
-            files.append({"board": board, "file": name, "asset": f"{board}-{name}",
-                          "sha256": hashlib.sha256(data).hexdigest(), "size": len(data), "path": f})
-    manifest = {"version": tag, "files": [{k: v for k, v in e.items() if k != "path"} for e in files]}
-    out = pathlib.Path(a.out)
-    out.mkdir(parents=True, exist_ok=True)
-    mf = out / "pocket-firmware.json"
-    mf.write_text(json.dumps(manifest, indent=2) + "\n")
-    for e in files:
-        # gh uses the file's own name as the asset name ("path#text" only sets a label), so both boards'
-        # bootloader.bin would collide: copy each image to its board-prefixed asset name first.
-        staged = out / e["asset"]
-        staged.write_bytes(e["path"].read_bytes())
-        e["path"] = staged
-        print(f"{e['asset']:36} {e['size']:>9} {e['sha256']}")
-    print(f"manifest: {mf}\ntag: {tag}")
-    cmd = ["gh", "release", "create", tag, str(mf), *[str(e["path"]) for e in files],
-           "--title", f"Pocket Player firmware {tag}",
-           "--notes", f"Firmware images for the web flasher, built from {git}. Hashes are in pocket-firmware.json."]
-    if not a.publish:
-        print("dry run; to publish:\n  " + " ".join(f"'{c}'" if " " in c else c for c in cmd))
-        return
-    subprocess.check_call(cmd, cwd=ROOT)
+    with tempfile.TemporaryDirectory(prefix="pocket-release-fw-") as work:
+        stage = pathlib.Path(work)
+        files = []
+        for board in BOARDS:
+            for name in FILES:
+                source = ROOT / "docs" / "fw" / board / name
+                if not source.is_file():
+                    sys.exit(f"missing {source.relative_to(ROOT)}; run scripts/build-pages.sh (or --build)")
+                asset = f"{board}-{name}"
+                shutil.copyfile(source, stage / asset)
+                files.append({"board": board, "file": name, "asset": asset})
+        # Hash the copied bytes, not the source files that may change while staging.
+        for entry in files:
+            data = (stage / entry["asset"]).read_bytes()
+            entry.update(sha256=hashlib.sha256(data).hexdigest(), size=len(data))
+            print(f"{entry['asset']:36} {entry['size']:>9} {entry['sha256']}")
+        mf = stage / "pocket-firmware.json"
+        mf.write_text(json.dumps({"version": tag, "files": files}, indent=2) + "\n")
+        save_snapshot(stage, a.out)
+        print(f"manifest: {pathlib.Path(a.out) / mf.name}\ntag: {tag}")
+        if not a.publish:
+            print("dry run; to publish, rerun with --publish")
+            return
+        cmd = ["gh", "release", "create", tag, str(mf), *[str(stage / e["asset"]) for e in files],
+               "--title", f"Pocket Player firmware {tag}",
+               "--notes", f"Firmware images for the web flasher, built from {git}. Hashes are in pocket-firmware.json."]
+        subprocess.check_call(cmd, cwd=ROOT)
 
 
-main()
+if __name__ == "__main__":
+    main()
