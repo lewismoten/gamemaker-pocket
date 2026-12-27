@@ -84,4 +84,59 @@ assert.equal(fits(120000, 60000, 100000), false);
   assert.ok(!sent.some((t) => t.startsWith('DISK ORDER')));
   await b.close();
 }
+// Send games replaces the first file, then the board rejects the second after its last chunk.
+{
+  const commands = [];
+  let firstSize = 2048;
+  const p = mockPort((t) => {
+    commands.push(t);
+    if (t === 'DISK LS') return `DISK F FIRST.GMP ${firstSize}\nDISK FREE 65536 131072\nDISK END`;
+    if (t.startsWith('DISK PUT ')) return 'DISK GO';
+    if (t === 'A') {
+      firstSize = 1;
+      return 'DISK OK 1\nDISK DONE FIRST.GMP 1';
+    }
+    if (t === 'B') return 'DISK OK 1\nDISK ERR notgmp';
+    if (t === 'DISK RESCAN') return 'DISK DONE games=1';
+    return hello(t);
+  });
+  withPort(p);
+
+  function element() {
+    return {
+      children: [],
+      handlers: {},
+      addEventListener(type, handler) { this.handlers[type] = handler; },
+      append(child) { this.children.push(child); },
+      replaceChildren() { this.children = []; },
+      setAttribute() {},
+      dispatchEvent() {},
+    };
+  }
+  const elements = new Map();
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, element());
+    return elements.get(id);
+  };
+  globalThis.document = { getElementById: get, createElement: element, querySelectorAll: () => [] };
+  await import('../docs/send.js');
+  try {
+    await get('send-connect').handlers.click();
+    const label = () => get('send-list').children[0].children[0].textContent;
+    assert.equal(label(), 'FIRST.GMP (2 KB)');
+    const files = [new File(['A'], 'FIRST.GMP'), new File(['B'], 'SECOND.GMP')];
+    get('send-files').handlers.change({ target: { files } });
+    await get('send-go').handlers.click();
+
+    const message = get('send-status').textContent;
+    assert.match(message, /1 of 2 games/);
+    assert.match(message, /notgmp/);
+    assert.doesNotMatch(message, /unchanged/i);
+    assert.deepEqual(commands.slice(commands.indexOf('B') + 1), ['DISK RESCAN', 'DISK LS']);
+    assert.equal(label(), 'FIRST.GMP (1 KB)');
+  } finally {
+    await get('send-disconnect').handlers.click();
+    delete globalThis.document;
+  }
+}
 console.log('pocketdisktest ok');

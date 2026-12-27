@@ -142,6 +142,7 @@ async function sendAll() {
   const stage = $('delivery-stage');
   const prog = $('send-progress');
   const todo = picked.filter((p) => p.good);
+  let completed = 0;
   prog.hidden = false;
   setBusy(true);
   try {
@@ -158,6 +159,7 @@ async function sendAll() {
         prog.value = sent;
         deliveryHook({ phase: 'progress', sent, ...ev }, stage);
       });
+      completed++;
       deliveryHook({ phase: 'done', sent: bytes.length, ...ev }, stage);
     }
     // New games go to the end of the order, after the ones already there.
@@ -170,7 +172,8 @@ async function sendAll() {
     status(`Sent ${todo.length} game${todo.length === 1 ? '' : 's'}. The board's list has them now.`, 'ok');
   } catch (e) {
     deliveryHook({ phase: 'error', name: '', sent: 0, total: 0, count: 0, index: 0 }, stage);
-    status(e.message + ' Nothing half-written is kept; the games already on the board are unchanged.', 'no');
+    status(`Upload confirmed for ${completed} of ${todo.length} game${todo.length === 1 ? '' : 's'}. ${e.message}`, 'no');
+    try { await board.rescan(); } catch (x) { /* still try to refresh the page's list */ }
     try { await reload(); } catch (x) { /* keep the error */ }
   }
   prog.hidden = true;
