@@ -60,10 +60,11 @@ static uint32_t frameHash(const World& w) {
   return h;
 }
 
-static int msum(const World& w) {
-  int32_t a = 0;
-  for (int i = 0; i < 30; i++) a += w.meter[i];
-  return a;
+// The 30 counters comma-joined, as web/scripts/pocketHostMeters.ts meterField() writes them (meters.slice(0, 30).join(',')).
+static std::string meterField(const World& w) {
+  std::string s;
+  for (int i = 0; i < 30; i++) s += (i ? "," : "") + std::to_string(w.meter[i]);
+  return s;
 }
 
 // FNV hash of one effect's 36 frequencies (72 bytes), as the web check computes from the .snd file.
@@ -117,10 +118,10 @@ static void applyKeys(World& w, int t, size_t& e) {
   }
 }
 static std::string stateLine(const World& w, int t, char code) {
-  char b[256];
-  snprintf(b, sizeof b, "S %d %c %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %u", t, code ? code : '-', w.level, w.cx[0], w.cx[1], w.cy[0],
-           w.cy[1], w.cseq, w.cframe, w.mx, w.my, w.sc.nx, w.sc.ny, w.sc.lsx, w.sc.lsy, w.score, w.nextx, w.nexty, w.scrx, w.scry, w.hitpts, w.lives, msum(w),
-           frameHash(w));
+  char b[640];  // 22 numbers, 30 counters of up to 11 characters and the hash
+  snprintf(b, sizeof b, "S %d %c %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %d %s %u", t, code ? code : '-', w.level, w.cx[0], w.cx[1], w.cy[0],
+           w.cy[1], w.cseq, w.cframe, w.mx, w.my, w.sc.nx, w.sc.ny, w.sc.lsx, w.sc.lsy, w.score, w.nextx, w.nexty, w.scrx, w.scry, w.hitpts, w.lives,
+           meterField(w).c_str(), frameHash(w));
   return b;
 }
 // A state line without its tick and code: what Restart level must give back.
